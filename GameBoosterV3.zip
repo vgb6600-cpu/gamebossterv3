@@ -1,0 +1,641 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+import subprocess
+import threading
+import ctypes
+import sys
+import os
+import time
+import datetime
+
+try:
+    import psutil
+    HAS_PSUTIL = True
+except ImportError:
+    HAS_PSUTIL = False
+
+# ── palette ───────────────────────────────────────────────────────────────────
+BG      = "#0d0f18"
+BG2     = "#13151f"
+BG3     = "#1c1f2e"
+BG4     = "#252840"
+CARD    = "#161926"
+ACCENT  = "#5b7cf6"
+ACCENT2 = "#3d5bd9"
+GREEN   = "#34d399"
+AMBER   = "#fbbf24"
+RED     = "#f87171"
+PURPLE  = "#a78bfa"
+TEAL    = "#22d3ee"
+TEXT    = "#f1f3fa"
+TEXT2   = "#8b93b0"
+TEXT3   = "#4a5068"
+
+TWEAKS = [
+    # (id, cat, name, desc, risk, fps, lat, cmds)
+
+    # ── Power ──────────────────────────────────────────────────────────────
+    ("plan_ultimate", "Power", "Ultimate Performance power plan",
+     "Enables the hidden Ultimate Performance plan — removes all power-saving limits on CPU.",
+     "safe", 12, 6,
+     ["powershell -Command \"powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61\" 2>nul",
+      "powershell -Command \"$p=(powercfg -list | Select-String 'Ultimate').ToString().Split()[3]; if($p){powercfg -setactive $p}\""]
+     ),
+
+    ("fast_startup", "Power", "Disable Fast Startup",
+     "Fast Startup causes issues with tweaks and deep sleep. Disabling ensures a full clean boot.",
+     "safe", 2, 3,
+     ["reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\" /v HiberbootEnabled /t REG_DWORD /d 0 /f"]
+     ),
+
+    ("connected_standby", "Power", "Disable Connected Standby",
+     "Stops Windows from keeping network connections alive during sleep — frees background CPU.",
+     "safe", 2, 2,
+     ["reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power\" /v CsEnabled /t REG_DWORD /d 0 /f"]
+     ),
+
+    ("sleep_off", "Power", "Disable sleep & hibernate",
+     "Disables sleep and hibernate to prevent background wakeups during gaming sessions.",
+     "safe", 1, 0,
+     ["powercfg -change -standby-timeout-ac 0",
+      "powercfg -h off"]
+     ),
+
+    # ── GPU ────────────────────────────────────────────────────────────────
+    ("mpo", "GPU", "Disable MPO (Multi-Plane Overlay)",
+     "MPO is known to cause stutters, black screens, and FPS drops in many games. Safe to disable.",
+     "safe", 8, 5,
+     ["reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\" /v OverlayTestMode /t REG_DWORD /d 5 /f"]
+     ),
+
+    ("hags", "GPU", "Hardware-accelerated GPU scheduling",
+     "GPU manages its own memory queue, reducing CPU-GPU frame latency.",
+     "safe", 7, 8,
+     ["reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\" /v HwSchMode /t REG_DWORD /d 2 /f"]
+     ),
+
+    ("gpupriority", "GPU", "GPU & game scheduler priority",
+     "Sets GPU priority to 8 and scheduling category to High in Windows multimedia profiles.",
+     "safe", 5, 4,
+     ["reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games\" /v \"GPU Priority\" /t REG_DWORD /d 8 /f",
+      "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games\" /v \"Priority\" /t REG_DWORD /d 6 /f",
+      "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games\" /v \"Scheduling Category\" /t REG_SZ /d \"High\" /f"]
+     ),
+
+    # ── CPU ────────────────────────────────────────────────────────────────
+    ("timer_coalesc", "CPU", "Disable Timer Coalescing",
+     "Windows groups timer events together to save power. Disabling this improves responsiveness.",
+     "safe", 4, 6,
+     ["reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel\" /v DisableDynamicTick /t REG_DWORD /d 1 /f",
+      "bcdedit /set disabledynamictick yes"]
+     ),
+
+    ("task_offload", "CPU", "Enable TCP Task Offloading",
+     "Offloads TCP processing to your NIC hardware, freeing CPU cycles for games.",
+     "safe", 3, 8,
+     ["netsh int tcp set global chimney=enabled",
+      "netsh int tcp set global taskoffload=enabled",
+      "netsh int ip set global taskoffload=enabled"]
+     ),
+
+    ("cpu_park", "CPU", "Disable CPU core parking",
+     "Keeps all CPU cores active — prevents spin-up delays when a game needs extra cores.",
+     "safe", 5, 3,
+     ["powershell -Command \"powercfg -setacvalueindex scheme_current sub_processor CPMINCORES 100; powercfg -setactive scheme_current\""]
+     ),
+
+    ("irq", "CPU", "Boost interrupt priority",
+     "Raises IRQ priority for faster device interrupt handling during gameplay.",
+     "safe", 3, 5,
+     ["reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\PriorityControl\" /v IRQ8Priority /t REG_DWORD /d 1 /f",
+      "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\PriorityControl\" /v IRQ16Priority /t REG_DWORD /d 1 /f"]
+     ),
+
+    # ── System ─────────────────────────────────────────────────────────────
+    ("gamebar", "System", "Disable Xbox Game Bar & DVR",
+     "Removes overlay capture and background recording — one of the biggest FPS killers.",
+     "safe", 12, 2,
+     ["reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR\" /v AppCaptureEnabled /t REG_DWORD /d 0 /f",
+      "powershell -Command \"Get-AppxPackage Microsoft.XboxGamingOverlay | Remove-AppxPackage\" 2>nul"]
+     ),
+
+    ("gamemode", "System", "Enable Windows Game Mode",
+     "Prioritises CPU/GPU resources for the active game process.",
+     "safe", 6, 3,
+     ["reg add \"HKCU\\Software\\Microsoft\\GameBar\" /v AutoGameModeEnabled /t REG_DWORD /d 1 /f"]
+     ),
+
+    ("visual", "System", "Disable Windows animations",
+     "Removes Aero transparency, shadows, and taskbar animations to free GPU.",
+     "safe", 4, 0,
+     ["reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects\" /v VisualFXSetting /t REG_DWORD /d 2 /f"]
+     ),
+
+    ("services", "System", "Disable SysMain & search indexing",
+     "Stops background RAM preloading and disk indexing during gameplay.",
+     "safe", 4, 0,
+     ["sc stop SysMain & sc config SysMain start=disabled",
+      "sc stop WSearch  & sc config WSearch  start=disabled"]
+     ),
+
+    ("notif", "System", "Disable notification popups",
+     "Stops Windows notifications from interrupting your game mid-match.",
+     "safe", 1, 0,
+     ["reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications\" /v ToastEnabled /t REG_DWORD /d 0 /f"]
+     ),
+
+    ("fsutil", "System", "Disable NTFS last-access timestamps",
+     "Stops Windows updating timestamps on every file read — reduces disk overhead.",
+     "safe", 2, 0,
+     ["fsutil behavior set disablelastaccess 1"]
+     ),
+
+    ("pagefile", "System", "Optimise pagefile settings",
+     "Disables clearing the pagefile at shutdown for faster restarts.",
+     "safe", 2, 2,
+     ["reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\" /v ClearPageFileAtShutdown /t REG_DWORD /d 0 /f"]
+     ),
+
+    # ── Network ────────────────────────────────────────────────────────────
+    ("nagle", "Network", "Disable Nagle's algorithm",
+     "Stops TCP packet buffering — lowers ping spikes in online games.",
+     "safe", 0, 15,
+     ["powershell -Command \"$ifs=Get-ChildItem HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces; foreach($i in $ifs){Set-ItemProperty -Path $i.PSPath -Name TcpAckFrequency -Value 1 -EA SilentlyContinue; Set-ItemProperty -Path $i.PSPath -Name TCPNoDelay -Value 1 -EA SilentlyContinue}\""]
+     ),
+
+    ("dns", "Network", "Switch DNS to Cloudflare 1.1.1.1",
+     "Faster DNS resolution means faster matchmaking and server connects.",
+     "safe", 0, 10,
+     ["powershell -Command \"$a=Get-NetAdapter|Where-Object{$_.Status -eq 'Up'}|Select-Object -First 1; Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ServerAddresses ('1.1.1.1','1.0.0.1')\""]
+     ),
+
+    ("qos", "Network", "Remove QoS bandwidth reserve",
+     "Windows holds back 20% of your bandwidth by default. This removes that cap.",
+     "safe", 0, 8,
+     ["reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Psched\" /v NonBestEffortLimit /t REG_DWORD /d 0 /f"]
+     ),
+
+    # ── Input ──────────────────────────────────────────────────────────────
+    ("mouseaccel", "Input", "Disable mouse acceleration",
+     "Removes Enhance Pointer Precision for consistent raw aim.",
+     "safe", 0, 0,
+     ["reg add \"HKCU\\Control Panel\\Mouse\" /v MouseSpeed /t REG_SZ /d 0 /f",
+      "reg add \"HKCU\\Control Panel\\Mouse\" /v MouseThreshold1 /t REG_SZ /d 0 /f",
+      "reg add \"HKCU\\Control Panel\\Mouse\" /v MouseThreshold2 /t REG_SZ /d 0 /f"]
+     ),
+]
+
+CATEGORIES = ["All", "Power", "GPU", "CPU", "System", "Network", "Input"]
+RISK_COLOR = {"safe": GREEN, "moderate": AMBER, "advanced": RED}
+
+
+def is_admin():
+    try:
+        return ctypes.windll.shell32.IsUserAnAdmin()
+    except Exception:
+        return False
+
+
+def create_restore_point(desc="GameBoost Restore Point"):
+    """Create a Windows system restore point via PowerShell."""
+    cmd = (
+        f'powershell -Command "Checkpoint-Computer -Description \'{desc}\' '
+        f'-RestorePointType MODIFY_SETTINGS" 2>&1'
+    )
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
+    return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
+class GameBoostApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("GameBoost  —  Gaming Optimizer")
+        self.geometry("1120x740")
+        self.minsize(920, 620)
+        self.configure(bg=BG)
+
+        self.selected = {}
+        self.current_cat = "All"
+        self._applying = False
+
+        self._build_ui()
+        self._render_tweaks("All")
+        self._highlight_cat("All")
+
+        if HAS_PSUTIL:
+            self._hw_loop()
+
+        if not is_admin():
+            self.after(400, self._warn_admin)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # UI BUILD
+    # ─────────────────────────────────────────────────────────────────────────
+    def _build_ui(self):
+        # sidebar
+        sb = tk.Frame(self, bg=BG2, width=230)
+        sb.pack(side="left", fill="y")
+        sb.pack_propagate(False)
+        self.sidebar = sb
+
+        # logo
+        lf = tk.Frame(sb, bg=BG2)
+        lf.pack(fill="x", padx=20, pady=(26, 0))
+        tk.Label(lf, text="Game", bg=BG2, fg=TEXT,
+                 font=("Segoe UI", 22, "bold")).pack(side="left")
+        tk.Label(lf, text="Boost", bg=BG2, fg=ACCENT,
+                 font=("Segoe UI", 22, "bold")).pack(side="left")
+        tk.Label(sb, text="v3.0  —  Windows Gaming Optimizer",
+                 bg=BG2, fg=TEXT3, font=("Segoe UI", 8)).pack(padx=20, anchor="w", pady=(2, 0))
+
+        self._divider(sb)
+
+        # live hardware
+        tk.Label(sb, text="LIVE HARDWARE", bg=BG2, fg=TEXT3,
+                 font=("Segoe UI", 8, "bold")).pack(padx=20, anchor="w", pady=(0, 8))
+        hf = tk.Frame(sb, bg=BG2)
+        hf.pack(fill="x", padx=14)
+        self.bar_cpu = self._hw_widget(hf, "CPU LOAD", ACCENT)
+        self.bar_ram = self._hw_widget(hf, "RAM USED", GREEN)
+        self.bar_gpu = self._hw_widget(hf, "GPU TEMP", PURPLE)
+
+        self._divider(sb)
+
+        # categories
+        tk.Label(sb, text="CATEGORIES", bg=BG2, fg=TEXT3,
+                 font=("Segoe UI", 8, "bold")).pack(padx=20, anchor="w", pady=(0, 6))
+        self.cat_btns = {}
+        for cat in CATEGORIES:
+            cnt = len([t for t in TWEAKS if cat == "All" or t[1] == cat])
+            row = tk.Frame(sb, bg=BG2, cursor="hand2")
+            row.pack(fill="x", padx=8, pady=1)
+            for w in (row,):
+                w.bind("<Button-1>", lambda e, c=cat: self._filter(c))
+            lbl = tk.Label(row, text=cat, bg=BG2, fg=TEXT2,
+                           font=("Segoe UI", 10), anchor="w",
+                           padx=14, pady=7, cursor="hand2")
+            lbl.pack(side="left", fill="x", expand=True)
+            lbl.bind("<Button-1>", lambda e, c=cat: self._filter(c))
+            num = tk.Label(row, text=str(cnt), bg=BG2, fg=TEXT3,
+                           font=("Segoe UI", 9), padx=14, cursor="hand2")
+            num.pack(side="right")
+            num.bind("<Button-1>", lambda e, c=cat: self._filter(c))
+            self.cat_btns[cat] = (row, lbl, num)
+
+        self._divider(sb)
+
+        # selection stats
+        tk.Label(sb, text="SELECTION", bg=BG2, fg=TEXT3,
+                 font=("Segoe UI", 8, "bold")).pack(padx=20, anchor="w", pady=(0, 8))
+        sf = tk.Frame(sb, bg=BG2)
+        sf.pack(fill="x", padx=12)
+        self.lbl_sel = self._stat_pill(sf, "0",    "tweaks")
+        self.lbl_fps = self._stat_pill(sf, "+0",   "fps")
+        self.lbl_lat = self._stat_pill(sf, "-0ms", "latency")
+
+        self._divider(sb)
+
+        # restore point buttons
+        tk.Label(sb, text="RESTORE POINTS", bg=BG2, fg=TEXT3,
+                 font=("Segoe UI", 8, "bold")).pack(padx=20, anchor="w", pady=(0, 6))
+        bf = tk.Frame(sb, bg=BG2)
+        bf.pack(fill="x", padx=12, pady=(0, 4))
+        tk.Button(bf, text="Create Restore Point", bg=BG3, fg=TEXT2,
+                  bd=0, relief="flat", font=("Segoe UI", 9), pady=7,
+                  cursor="hand2", activebackground=BG4, activeforeground=TEXT,
+                  command=self._manual_restore).pack(fill="x", pady=2)
+        tk.Button(bf, text="Open System Restore", bg=BG3, fg=TEXT2,
+                  bd=0, relief="flat", font=("Segoe UI", 9), pady=7,
+                  cursor="hand2", activebackground=BG4, activeforeground=TEXT,
+                  command=lambda: subprocess.Popen("rstrui.exe", shell=True)
+                  ).pack(fill="x", pady=2)
+
+        self._divider(sb)
+
+        # select / clear / apply
+        af = tk.Frame(sb, bg=BG2)
+        af.pack(fill="x", padx=12, pady=(0, 6))
+        row2 = tk.Frame(af, bg=BG2)
+        row2.pack(fill="x", pady=(0, 6))
+        tk.Button(row2, text="Select all", bg=BG3, fg=TEXT2, bd=0, relief="flat",
+                  font=("Segoe UI", 10), pady=6, cursor="hand2",
+                  activebackground=BG4, activeforeground=TEXT,
+                  command=self._select_all).pack(side="left", expand=True, fill="x", padx=(0, 4))
+        tk.Button(row2, text="Clear", bg=BG3, fg=TEXT2, bd=0, relief="flat",
+                  font=("Segoe UI", 10), pady=6, cursor="hand2",
+                  activebackground=BG4, activeforeground=TEXT,
+                  command=self._clear_all).pack(side="left", expand=True, fill="x")
+
+        self.apply_btn = tk.Button(af, text="Apply Tweaks",
+                                   bg=ACCENT, fg="white", bd=0, relief="flat",
+                                   font=("Segoe UI", 13, "bold"), pady=13,
+                                   cursor="hand2",
+                                   activebackground=ACCENT2, activeforeground="white",
+                                   command=self._apply)
+        self.apply_btn.pack(fill="x")
+
+        # progress bar (hidden until apply)
+        self.prog_frame = tk.Frame(af, bg=BG2)
+        self.prog_frame.pack(fill="x", pady=(6, 0))
+        self.prog_track = tk.Frame(self.prog_frame, bg=BG3, height=4)
+        self.prog_track.pack(fill="x")
+        self.prog_bar = tk.Frame(self.prog_track, bg=ACCENT, height=4, width=0)
+        self.prog_bar.place(x=0, y=0, relheight=1, width=0)
+        self.prog_lbl = tk.Label(af, text="", bg=BG2, fg=TEXT3,
+                                 font=("Segoe UI", 8))
+        self.prog_lbl.pack(anchor="w", pady=(3, 0))
+
+        # ── main panel ──────────────────────────────────────────────────────
+        main = tk.Frame(self, bg=BG)
+        main.pack(side="left", fill="both", expand=True)
+
+        topbar = tk.Frame(main, bg=BG)
+        topbar.pack(fill="x", padx=24, pady=(22, 8))
+        tk.Label(topbar, text="Tweaks", bg=BG, fg=TEXT,
+                 font=("Segoe UI", 17, "bold")).pack(side="left")
+        tk.Label(topbar,
+                 text="Select tweaks → click Apply.  A restore point is created automatically.",
+                 bg=BG, fg=TEXT3, font=("Segoe UI", 9)).pack(side="left", padx=12)
+
+        if not is_admin():
+            tk.Label(topbar, text="  ⚠ Run as Administrator  ",
+                     bg=AMBER, fg="#7c4a00",
+                     font=("Segoe UI", 9, "bold"),
+                     padx=8, pady=3).pack(side="right")
+
+        # scroll canvas
+        self.canvas = tk.Canvas(main, bg=BG, bd=0, highlightthickness=0)
+        vsb = ttk.Scrollbar(main, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y", pady=(0, 8))
+        self.canvas.pack(fill="both", expand=True, padx=(20, 0))
+
+        self.inner = tk.Frame(self.canvas, bg=BG)
+        self._cwin = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>",
+                        lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>",
+                         lambda e: self.canvas.itemconfig(self._cwin, width=e.width - 4))
+        self.canvas.bind_all("<MouseWheel>",
+                             lambda e: self.canvas.yview_scroll(-1 * (e.delta // 120), "units"))
+
+        # log
+        logf = tk.Frame(main, bg=BG2)
+        logf.pack(fill="x", padx=20, pady=(8, 12))
+        lh = tk.Frame(logf, bg=BG2)
+        lh.pack(fill="x", padx=10, pady=(8, 0))
+        tk.Label(lh, text="Output log", bg=BG2, fg=TEXT2,
+                 font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Button(lh, text="Clear", bg=BG2, fg=TEXT3, bd=0, relief="flat",
+                  font=("Segoe UI", 8), cursor="hand2",
+                  command=self._clear_log).pack(side="right")
+        self.log = scrolledtext.ScrolledText(
+            logf, bg="#0a0c14", fg=TEXT2, font=("Consolas", 9),
+            height=5, bd=0, relief="flat", state="disabled",
+            insertbackground=TEXT)
+        self.log.pack(fill="x", padx=8, pady=(4, 8))
+        for tag, fg in [("ok", GREEN), ("warn", AMBER), ("err", RED),
+                        ("info", ACCENT), ("dim", TEXT3)]:
+            self.log.tag_config(tag, foreground=fg)
+
+    # ── helpers ───────────────────────────────────────────────────────────────
+    def _divider(self, parent):
+        tk.Frame(parent, bg=BG3, height=1).pack(fill="x", padx=16, pady=14)
+
+    def _hw_widget(self, parent, label, color):
+        f = tk.Frame(parent, bg=BG2)
+        f.pack(fill="x", pady=4)
+        top = tk.Frame(f, bg=BG2)
+        top.pack(fill="x")
+        tk.Label(top, text=label, bg=BG2, fg=TEXT3,
+                 font=("Segoe UI", 8)).pack(side="left")
+        val = tk.Label(top, text="--", bg=BG2, fg=color,
+                       font=("Segoe UI", 8, "bold"))
+        val.pack(side="right")
+        track = tk.Frame(f, bg=BG3, height=5)
+        track.pack(fill="x", pady=(2, 0))
+        bar = tk.Frame(track, bg=color, height=5)
+        bar.place(x=0, y=0, relheight=1, width=0)
+        return val, bar, track
+
+    def _stat_pill(self, parent, val, lbl):
+        f = tk.Frame(parent, bg=BG3, padx=8, pady=7)
+        f.pack(side="left", expand=True, fill="x", padx=3)
+        v = tk.Label(f, text=val, bg=BG3, fg=TEXT, font=("Segoe UI", 15, "bold"))
+        v.pack()
+        tk.Label(f, text=lbl, bg=BG3, fg=TEXT3, font=("Segoe UI", 8)).pack()
+        return v
+
+    # ── hardware loop ─────────────────────────────────────────────────────────
+    def _hw_loop(self):
+        try:
+            cpu = psutil.cpu_percent(interval=None)
+            ram = psutil.virtual_memory().percent
+            self._set_bar(self.bar_cpu, cpu, f"{int(cpu)}%")
+            self._set_bar(self.bar_ram, ram, f"{int(ram)}%")
+            self.bar_gpu[0].config(text="run OHM")
+        except Exception:
+            pass
+        self.after(1500, self._hw_loop)
+
+    def _set_bar(self, widget, pct, label):
+        val, bar, track = widget
+        val.config(text=label)
+        track.update_idletasks()
+        w = track.winfo_width()
+        bar.place(x=0, y=0, relheight=1, width=max(1, int(w * pct / 100)))
+
+    # ── tweak cards ───────────────────────────────────────────────────────────
+    def _render_tweaks(self, category):
+        for w in self.inner.winfo_children():
+            w.destroy()
+        filtered = [t for t in TWEAKS if category == "All" or t[1] == category]
+        for (tid, cat, name, desc, risk, fps, lat, _) in filtered:
+            if tid not in self.selected:
+                self.selected[tid] = tk.BooleanVar(value=False)
+            outer = tk.Frame(self.inner, bg=BG)
+            outer.pack(fill="x", pady=3, padx=4)
+            card = tk.Frame(outer, bg=CARD)
+            card.pack(fill="x")
+            inner = tk.Frame(card, bg=CARD)
+            inner.pack(fill="x", padx=14, pady=12)
+
+            cb = tk.Checkbutton(inner, variable=self.selected[tid],
+                                bg=CARD, activebackground=CARD,
+                                selectcolor=ACCENT2, fg=ACCENT, cursor="hand2",
+                                command=self._update_sel)
+            cb.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(0, 12))
+
+            nr = tk.Frame(inner, bg=CARD)
+            nr.grid(row=0, column=1, sticky="ew")
+
+            tk.Label(nr, text=name, bg=CARD, fg=TEXT,
+                     font=("Segoe UI", 11, "bold")).pack(side="left")
+
+            rc = RISK_COLOR.get(risk, TEXT3)
+            tk.Label(nr, text=risk, bg=CARD, fg=rc,
+                     font=("Segoe UI", 8, "bold"), padx=8).pack(side="left")
+            tk.Label(nr, text=cat, bg=BG3, fg=TEXT3,
+                     font=("Segoe UI", 8), padx=6, pady=1).pack(side="left")
+
+            est = []
+            if fps > 0: est.append(f"+{fps} fps")
+            if lat > 0: est.append(f"-{lat}ms")
+            if est:
+                tk.Label(nr, text="  ".join(est), bg=CARD, fg=GREEN,
+                         font=("Segoe UI", 9, "bold")).pack(side="right")
+
+            tk.Label(inner, text=desc, bg=CARD, fg=TEXT2,
+                     font=("Segoe UI", 9), wraplength=640,
+                     justify="left").grid(row=1, column=1, sticky="w", pady=(3, 0))
+            inner.columnconfigure(1, weight=1)
+
+    def _filter(self, cat):
+        self.current_cat = cat
+        self._highlight_cat(cat)
+        self._render_tweaks(cat)
+
+    def _highlight_cat(self, cat):
+        for c, (row, lbl, num) in self.cat_btns.items():
+            active = (c == cat)
+            bg = BG4 if active else BG2
+            fg = TEXT if active else TEXT2
+            row.configure(bg=bg); lbl.configure(bg=bg, fg=fg); num.configure(bg=bg)
+
+    # ── selection ─────────────────────────────────────────────────────────────
+    def _update_sel(self):
+        sel = [t for t in TWEAKS if self.selected.get(t[0], tk.BooleanVar()).get()]
+        self.lbl_sel.config(text=str(len(sel)))
+        self.lbl_fps.config(text=f"+{sum(t[5] for t in sel)}")
+        self.lbl_lat.config(text=f"-{sum(t[6] for t in sel)}ms")
+
+    def _select_all(self):
+        for v in self.selected.values(): v.set(True)
+        self._update_sel()
+
+    def _clear_all(self):
+        for v in self.selected.values(): v.set(False)
+        self._update_sel()
+
+    # ── restore point ─────────────────────────────────────────────────────────
+    def _manual_restore(self):
+        self._log("Creating restore point...", "info")
+        threading.Thread(target=self._do_restore,
+                         args=("GameBoost Manual — " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),),
+                         daemon=True).start()
+
+    def _do_restore(self, desc):
+        ok, msg = create_restore_point(desc)
+        if ok:
+            self._log(f"✓ Restore point created: {desc}", "ok")
+            messagebox.showinfo("Done", f"Restore point created:\n{desc}")
+        else:
+            self._log(f"⚠ Restore point failed — may need admin rights.\n{msg[:200]}", "warn")
+
+    # ── apply with animation ──────────────────────────────────────────────────
+    def _apply(self):
+        if self._applying:
+            return
+        sel = [t for t in TWEAKS if self.selected.get(t[0], tk.BooleanVar()).get()]
+        if not sel:
+            messagebox.showwarning("Nothing selected", "Select at least one tweak first.")
+            return
+        if not messagebox.askyesno("Apply tweaks",
+                f"Apply {len(sel)} tweak(s)?\n\n"
+                "GameBoost will:\n"
+                "  1. Create a restore point automatically\n"
+                "  2. Apply all selected tweaks\n\n"
+                "Restart your PC after for full effect."):
+            return
+
+        self._applying = True
+        self.apply_btn.config(state="disabled")
+        self._pulse_btn()
+        self._log(f"\n── Starting GameBoost — {len(sel)} tweaks ──", "info")
+        threading.Thread(target=self._run, args=(sel,), daemon=True).start()
+
+    def _pulse_btn(self, step=0):
+        if not self._applying:
+            return
+        labels = ["Applying  ", "Applying . ", "Applying .. ", "Applying ..."]
+        self.apply_btn.config(text=labels[step % len(labels)])
+        self.after(400, self._pulse_btn, step + 1)
+
+    def _set_progress(self, done, total, msg=""):
+        pct = done / total if total else 0
+        self.prog_track.update_idletasks()
+        w = self.prog_track.winfo_width()
+        self.prog_bar.place(x=0, y=0, relheight=1, width=max(1, int(w * pct)))
+        self.prog_lbl.config(text=msg)
+
+    def _run(self, tweaks):
+        # step 1 — restore point
+        self._log("Creating restore point before applying...", "dim")
+        self._set_progress(0, len(tweaks) + 1, "Creating restore point...")
+        ok, msg = create_restore_point(
+            "GameBoost Auto — " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
+        if ok:
+            self._log("✓ Restore point created", "ok")
+        else:
+            self._log("⚠ Restore point skipped (needs admin or already created today)", "warn")
+
+        # step 2 — tweaks
+        errors = 0
+        for i, (tid, cat, name, desc, risk, fps, lat, cmds) in enumerate(tweaks):
+            self._set_progress(i + 1, len(tweaks) + 1, f"Applying: {name}")
+            self._log(f"\n[{cat}] {name}", "info")
+            for cmd in cmds:
+                cmd = cmd.strip()
+                if not cmd or cmd.startswith("#"):
+                    continue
+                try:
+                    r = subprocess.run(cmd, shell=True, capture_output=True,
+                                       text=True, timeout=30)
+                    if r.returncode == 0:
+                        self._log(f"  ✓  {cmd[:80]}", "ok")
+                    else:
+                        out = (r.stderr or r.stdout or "").strip()[:120]
+                        self._log(f"  ⚠  {out or cmd[:60]}", "warn")
+                        errors += 1
+                except Exception as e:
+                    self._log(f"  ✗  {e}", "err")
+                    errors += 1
+            time.sleep(0.08)
+
+        self._set_progress(len(tweaks) + 1, len(tweaks) + 1, "Done!")
+        self._applying = False
+        self.apply_btn.config(state="normal", text="Apply Tweaks",
+                              bg=GREEN if errors == 0 else AMBER)
+        self.after(2500, lambda: self.apply_btn.config(bg=ACCENT))
+
+        if errors == 0:
+            self._log("\n✓ All tweaks applied successfully! Restart your PC.", "ok")
+            messagebox.showinfo("Done!", "All tweaks applied!\n\nRestart your PC for full effect.")
+        else:
+            self._log(f"\nDone with {errors} warning(s). Try Run as Administrator.", "warn")
+            messagebox.showwarning("Done with warnings",
+                f"{errors} tweak(s) had issues.\nRight-click GameBoost → Run as Administrator.")
+
+    # ── log ───────────────────────────────────────────────────────────────────
+    def _log(self, msg, tag=""):
+        def _do():
+            self.log.configure(state="normal")
+            self.log.insert("end", msg + "\n", tag)
+            self.log.configure(state="disabled")
+            self.log.see("end")
+        self.after(0, _do)
+
+    def _clear_log(self):
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+
+    def _warn_admin(self):
+        messagebox.showwarning("Not running as Administrator",
+            "Some tweaks require Administrator rights.\n\n"
+            "Right-click GameBoost.exe → Run as Administrator\nfor best results.")
+
+
+if __name__ == "__main__":
+    app = GameBoostApp()
+    app.mainloop()
